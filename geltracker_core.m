@@ -1,31 +1,40 @@
 function out = geltracker_core(folder, varargin)
 % GELTRACKER_CORE  Standalone DIC (Steps 3-4 only).
-% Pick 4 regions (R1-R4) on a reference image, then track them across a
-% folder of load-step images and return the R1-R2 and R3-R4 distances (in
-% original pixels) for every image -- exactly what Step 3 + Step 4 produce.
+% Pick 4 markers on a reference image, then track them across every image in
+% the folder and return the HORIZONTAL separations of the top pair (R1-R2) and
+% the bottom pair (R3-R4), plus the change in those separations, in original
+% pixels -- exactly what Step 3 + Step 4 produce.
+%
+% Markers are assigned by POSITION, not draw order:
+%   R1 = top-left, R2 = top-right, R3 = bottom-left, R4 = bottom-right.
+% The reference image is analyzed as frame 1 (its own baseline), so ALL images
+% in the folder appear in the results.
 %
 % ------------------------------------------------------------------ USAGE
 %   out = geltracker_core;                 % prompts you to pick the folder
 %   out = geltracker_core('C:\path\to\data');
 %   out = geltracker_core(folder, 'ScaleFactor', 2, 'ShowOverlays', true);
 %   out = geltracker_core(folder, 'Rects', savedRects);   % reuse previous ROIs
+%   out = geltracker_core(folder, 'IncludeReference', false);  % skip the reference
 %
 % ------------------------------------------------------- FOLDER CONTENTS
 %   - ONE reference image named  reference.jpg  (or .png/.jpeg/.tif/.bmp)
 %   - the load-step images (any names; processed in natural order)
 %
 % ------------------------------------------------------------- RETURNS
-%   out.files       Nx1 image filenames, in order
-%   out.dist12      Nx1 distance R1-R2  (original pixels)
-%   out.dist34      Nx1 distance R3-R4  (original pixels)
+%   out.files       Nx1 image filenames, in order (reference first)
+%   out.dist12      Nx1 HORIZONTAL distance R1-R2, top pair    (original px)
+%   out.dist34      Nx1 HORIZONTAL distance R3-R4, bottom pair (original px)
+%   out.delta12     Nx1 change in dist12 vs. frame 1 (original px)
+%   out.delta34     Nx1 change in dist34 vs. frame 1 (original px)
 %   out.centroids   Nx8 [R1x R1y R2x R2y R3x R3y R4x R4y] (original pixels)
 %   out.confidence  Nx4 match quality per ROI (0-1; low => weak/bad track)
 %   out.rects       4x4 reference ROI boxes [x y w h] (upscaled pixels)
 %   out.scale       scale factor used
 %   out.table       all of the above as a MATLAB table
 %
-% Also writes to the folder:  dic_results.csv, dic_results.mat,
-% dic_curves.png (the two distances vs image number), and -- if
+% Also writes to the folder:  geltracker_results.csv, geltracker_results.mat,
+% geltracker_curves.png (distance and change-in-distance vs image number), and -- if
 % 'ShowOverlays' is true -- an \overlays subfolder with an annotated image
 % per frame.
 %
@@ -38,10 +47,12 @@ function out = geltracker_core(folder, varargin)
     p.addParameter('ScaleFactor', 2, @(x)isnumeric(x)&&isscalar(x)&&x>=1);
     p.addParameter('ShowOverlays', false, @(x)islogical(x)||ismember(x,[0 1]));
     p.addParameter('Rects', [], @(x)isempty(x)||isequal(size(x),[4 4]));
+    p.addParameter('IncludeReference', true, @(x)islogical(x)||ismember(x,[0 1]));
     p.parse(varargin{:});
     scaleFactor  = p.Results.ScaleFactor;
     showOverlays = logical(p.Results.ShowOverlays);
     rects        = p.Results.Rects;
+    includeRef   = logical(p.Results.IncludeReference);
 
     % ---------- folder ----------
     if nargin < 1 || isempty(folder)
@@ -65,8 +76,17 @@ function out = geltracker_core(folder, varargin)
     refName  = names{find(isRef,1)};
     imgNames = names(~isRef);
     imgNames = imgNames(natsortidx(imgNames));      % natural order (0001,0002,...)
-    N = numel(imgNames);
-    if N < 1, error('geltracker_core:noframes', 'Found the reference but no load-step images.'); end
+    if isempty(imgNames)
+        error('geltracker_core:noframes', 'Found the reference but no load-step images.');
+    end
+    % Analyze EVERY image in the folder: the reference is tracked as frame 1
+    % (its own baseline, zero change), then the load-step images follow.
+    if includeRef
+        frameNames = [{refName}, imgNames(:).'];
+    else
+        frameNames = imgNames(:).';
+    end
+    N = numel(frameNames);
 
     % ---------- load & upscale reference ----------
     refImg = imresize(loadGray(fullfile(folder, refName)), scaleFactor, 'lanczos3');
@@ -74,15 +94,20 @@ function out = geltracker_core(folder, varargin)
     % ---------- pick 4 ROIs (or reuse) ----------
     if isempty(rects)
         rects = zeros(4,4);
-        f = figure('Name','Select ROIs on the reference'); imshow(refImg); hold on;
+        f = figure('Name','Select the 4 markers on the reference'); imshow(refImg); hold on;
         for i = 1:4
-            title(sprintf('Draw region R%d (click-drag a box)', i));
+            title(sprintf('Draw a box around marker %d of 4  (any order)', i));
             rects(i,:) = round(getrect);
             rectangle('Position', rects(i,:), 'EdgeColor','g', 'LineWidth',2);
-            text(rects(i,1), rects(i,2)-10, sprintf('R%d',i), 'Color','g','FontWeight','bold');
         end
         pause(0.4); if isvalid(f), close(f); end
     end
+
+    % Assign the 4 boxes to fixed positions regardless of draw order:
+    %   R1 = top-left, R2 = top-right, R3 = bottom-left, R4 = bottom-right.
+    % This keeps R1-R2 (top pair) and R3-R4 (bottom pair) consistent every run.
+    rects = orderCorners(rects);
+
     regions = cell(1,4);
     for j = 1:4
         t = imcrop(refImg, rects(j,:));
@@ -99,9 +124,9 @@ function out = geltracker_core(folder, varargin)
         ovDir = fullfile(folder,'overlays'); if ~isfolder(ovDir), mkdir(ovDir); end
     end
 
-    fprintf('DIC tracking %d images (scale %dx)...\n', N, scaleFactor);
+    fprintf('GelTracker: analyzing %d images (scale %dx)...\n', N, scaleFactor);
     for i = 1:N
-        img = imresize(loadGray(fullfile(folder, imgNames{i})), scaleFactor, 'lanczos3');
+        img = imresize(loadGray(fullfile(folder, frameNames{i})), scaleFactor, 'lanczos3');
 
         cen = zeros(4,2);          % upscaled-pixel centroids
         for j = 1:4
@@ -115,9 +140,11 @@ function out = geltracker_core(folder, varargin)
             conf(i,j) = maxc;
         end
 
-        % distances in original pixels (upscaled distance / scale)
-        dist12(i) = norm(cen(2,:) - cen(1,:)) / scaleFactor;
-        dist34(i) = norm(cen(4,:) - cen(3,:)) / scaleFactor;
+        % HORIZONTAL distances only (x-separation), in original pixels.
+        % Compression is measured along x, so vertical wobble of a marker does
+        % not contaminate the distance.
+        dist12(i) = abs(cen(2,1) - cen(1,1)) / scaleFactor;   % top pair
+        dist34(i) = abs(cen(4,1) - cen(3,1)) / scaleFactor;   % bottom pair
         centroids(i,:) = reshape((cen ./ scaleFactor).', 1, 8);
 
         if showOverlays
@@ -128,55 +155,108 @@ function out = geltracker_core(folder, varargin)
                     'EdgeColor','g','LineWidth',1);
                 text(cen(j,1)-tW/2, cen(j,2)-tH/2-5, sprintf('R%d',j),'Color','y');
             end
-            line(cen(1:2,1),cen(1:2,2),'Color','r','LineWidth',2);
-            line(cen(3:4,1),cen(3:4,2),'Color','b','LineWidth',2);
-            [~,base] = fileparts(imgNames{i});
+            % horizontal measurement lines (drawn at each pair's mean height)
+            yTop = mean(cen(1:2,2)); yBot = mean(cen(3:4,2));
+            line(cen(1:2,1), [yTop yTop], 'Color','r','LineWidth',2);
+            line(cen(3:4,1), [yBot yBot], 'Color','b','LineWidth',2);
+            [~,base] = fileparts(frameNames{i});
             exportgraphics(gca, fullfile(ovDir,[base '_overlay.png']), 'Resolution',150);
             close(fig);
         end
 
         if any(conf(i,:) < 0.5)
-            fprintf('  %3d/%d  %-20s  d12=%.2f d34=%.2f  (LOW match: %s)\n', ...
-                i, N, imgNames{i}, dist12(i), dist34(i), mat2str(round(conf(i,:),2)));
+            fprintf('  %3d/%d  %-20s  dx12=%.2f dx34=%.2f  (LOW match: %s)\n', ...
+                i, N, frameNames{i}, dist12(i), dist34(i), mat2str(round(conf(i,:),2)));
         else
-            fprintf('  %3d/%d  %-20s  d12=%.2f d34=%.2f px\n', ...
-                i, N, imgNames{i}, dist12(i), dist34(i));
+            fprintf('  %3d/%d  %-20s  dx12=%.2f dx34=%.2f px\n', ...
+                i, N, frameNames{i}, dist12(i), dist34(i));
         end
     end
 
+    % ---------- change in distance (relative to the first frame) ----------
+    delta12 = dist12 - dist12(1);      % + = pair moved apart, - = compressed
+    delta34 = dist34 - dist34(1);
+
     % ---------- assemble output ----------
     out = struct();
-    out.files      = imgNames(:);
-    out.dist12     = dist12;
-    out.dist34     = dist34;
+    out.files      = frameNames(:);
+    out.dist12     = dist12;           % horizontal separation, top pair (px)
+    out.dist34     = dist34;           % horizontal separation, bottom pair (px)
+    out.delta12    = delta12;          % change from frame 1 (px)
+    out.delta34    = delta34;
     out.centroids  = centroids;
     out.confidence = conf;
     out.rects      = rects;
     out.scale      = scaleFactor;
-    out.table = table((1:N).', imgNames(:), dist12, dist34, ...
+    out.table = table((1:N).', frameNames(:), dist12, dist34, delta12, delta34, ...
         centroids(:,1),centroids(:,2),centroids(:,3),centroids(:,4), ...
         centroids(:,5),centroids(:,6),centroids(:,7),centroids(:,8), ...
         min(conf,[],2), ...
-        'VariableNames', {'index','file','dist12_px','dist34_px', ...
+        'VariableNames', {'index','file','dx12_px','dx34_px','ddx12_px','ddx34_px', ...
         'R1x','R1y','R2x','R2y','R3x','R3y','R4x','R4y','min_match'});
 
     % ---------- save results ----------
-    try, writetable(out.table, fullfile(folder,'dic_results.csv')); catch, end
-    try, save(fullfile(folder,'dic_results.mat'), 'out'); catch, end
+    try, writetable(out.table, fullfile(folder,'geltracker_results.csv')); catch, end
+    try, save(fullfile(folder,'geltracker_results.mat'), 'out'); catch, end
 
-    % ---------- deformation plot ----------
+    % ---------- deformation plot (distance + change in distance) ----------
     try
-        fig = figure('Color','w','Name','DIC distances');
-        plot(1:N, dist12, '-o', 'LineWidth',1.5); hold on;
-        plot(1:N, dist34, '-s', 'LineWidth',1.5);
-        xlabel('Image number'); ylabel('Distance [original pixels]');
-        title('Tracked distances across load steps');
-        legend({'R1-R2','R3-R4'}, 'Location','best'); grid on;
-        exportgraphics(gca, fullfile(folder,'dic_curves.png'), 'Resolution',200);
+        fig = figure('Color','w','Name','GelTracker distances','Position',[100 100 640 620]);
+        ax1 = subplot(2,1,1,'Parent',fig);
+        styleDistancePlot(ax1, dist12, dist34, false);
+        ax2 = subplot(2,1,2,'Parent',fig);
+        styleDistancePlot(ax2, delta12, delta34, true);
+        exportgraphics(fig, fullfile(folder,'geltracker_curves.png'), 'Resolution',200);
     catch
     end
 
-    fprintf('\nDone. Wrote dic_results.csv, dic_results.mat, dic_curves.png to:\n  %s\n', folder);
+    fprintf('\nDone. Wrote geltracker_results.csv, geltracker_results.mat, geltracker_curves.png to:\n  %s\n', folder);
+end
+
+% =========================================================================
+function rr = orderCorners(rects)
+% Reorder 4 boxes [x y w h] to [top-left; top-right; bottom-left; bottom-right]
+% by their centers, so R1-R4 map to fixed positions regardless of draw order.
+    cx = rects(:,1) + rects(:,3)/2;
+    cy = rects(:,2) + rects(:,4)/2;
+    [~, ord] = sort(cy);                 % smaller y = higher up (top)
+    top = ord(1:2); bot = ord(3:4);
+    if cx(top(1)) <= cx(top(2)), TL = top(1); TR = top(2); else, TL = top(2); TR = top(1); end
+    if cx(bot(1)) <= cx(bot(2)), BL = bot(1); BR = bot(2); else, BL = bot(2); BR = bot(1); end
+    rr = rects([TL TR BL BR], :);
+end
+
+% =========================================================================
+function styleDistancePlot(ax, d12, d34, isDelta)
+% Plot the two horizontal measurements with the larger mean always drawn on
+% top in orange and the smaller in blue, so the graph never comes out flopped.
+% isDelta=true labels the axis as a change and adds a zero reference line.
+    if nargin < 4, isDelta = false; end
+    n = numel(d12); x = 1:n;
+    cBlue = [0 0.447 0.741]; cOrange = [0.850 0.325 0.098];
+    if mean(d34) >= mean(d12)
+        topD = d34; topName = 'R3-R4 (bottom pair)';
+        botD = d12; botName = 'R1-R2 (top pair)';
+    else
+        topD = d12; topName = 'R1-R2 (top pair)';
+        botD = d34; botName = 'R3-R4 (bottom pair)';
+    end
+    hold(ax,'on');
+    if isDelta
+        plot(ax,[1 max(n,2)],[0 0],':','Color',[.6 .6 .6],'LineWidth',1);
+    end
+    hT = plot(ax, x, topD, '-o', 'Color', cOrange, 'LineWidth',1.5, 'MarkerSize',4);
+    hB = plot(ax, x, botD, '-o', 'Color', cBlue,   'LineWidth',1.5, 'MarkerSize',4);
+    hold(ax,'off'); grid(ax,'on'); xlim(ax,[1 max(n,2)]);
+    xlabel(ax,'Image number');
+    if isDelta
+        ylabel(ax,'Change in distance [px]');
+        title(ax,'Change in horizontal distance (vs. image 1)');
+    else
+        ylabel(ax,'Horizontal distance [px]');
+        title(ax,'Horizontal distance across load steps');
+    end
+    legend(ax,[hT hB],{topName,botName},'Location','east');
 end
 
 % =========================================================================
