@@ -37,13 +37,15 @@ function GelTracker()
     uibutton(c1,'Text','Browse…','ButtonPushedFcn',@(~,~)onBrowse());
 
     % options row
-    c2 = uigridlayout(G,[1 4]); c2.Layout.Row = 3;
-    c2.ColumnWidth = {'1x','fit','fit','fit'}; c2.Padding = [0 0 0 0]; c2.ColumnSpacing = 8;
+    c2 = uigridlayout(G,[1 5]); c2.Layout.Row = 3;
+    c2.ColumnWidth = {'1x','fit','fit','fit','fit'}; c2.Padding = [0 0 0 0]; c2.ColumnSpacing = 8;
     infoLbl = uilabel(c2,'Text','Select a folder containing reference.* and the load-step images.', ...
         'FontColor',[0.3 0.3 0.3]);
     uilabel(c2,'Text','Scale factor');
     scaleSpin = uispinner(c2,'Limits',[1 6],'Value',2,'Step',1);
-    ovCheck = uicheckbox(c2,'Text','Save overlay images');
+    ovCheck = uicheckbox(c2,'Text','Save overlays');
+    showDelta = uicheckbox(c2,'Text','Plot change in distance', ...
+        'ValueChangedFcn',@(~,~)replot());
 
     % action buttons row
     c3 = uigridlayout(G,[1 3]); c3.Layout.Row = 4;
@@ -85,8 +87,8 @@ function GelTracker()
             infoLbl.Text = sprintf('Found %s but no load-step images.', refName);
             selectBtn.Enable = 'off'; runBtn.Enable = 'off'; return;
         end
-        infoLbl.Text = sprintf('Reference: %s    |    %d load-step images found.', ...
-            refName, numel(imgNames));
+        infoLbl.Text = sprintf('Reference: %s    |    %d images will be analyzed (reference + %d load steps).', ...
+            refName, numel(imgNames)+1, numel(imgNames));
         selectBtn.Enable = 'on'; runBtn.Enable = 'off';
         rectsDraw = []; drawScale = NaN; statusLbl.Text = 'ROIs: not set';
     end
@@ -98,14 +100,13 @@ function GelTracker()
             f = figure('Name','Select 4 ROIs on the reference'); imshow(refUp); hold on;
             r = zeros(4,4);
             for i = 1:4
-                title(sprintf('Draw region R%d  (click-drag a box)', i));
+                title(sprintf('Draw a box around marker %d of 4  (any order)', i));
                 r(i,:) = round(getrect);
                 rectangle('Position',r(i,:),'EdgeColor','g','LineWidth',2);
-                text(r(i,1),r(i,2)-10,sprintf('R%d',i),'Color','g','FontWeight','bold');
             end
             pause(0.3); if isvalid(f), close(f); end
-            rectsDraw = r; drawScale = sf;
-            statusLbl.Text = sprintf('ROIs: set (drawn at %dx)', sf);
+            rectsDraw = localOrderCorners(r); drawScale = sf;   % TL,TR,BL,BR
+            statusLbl.Text = sprintf('ROIs: set (drawn at %dx, assigned by position)', sf);
             runBtn.Enable = 'on';
         catch ME
             uialert(fig, ME.message, 'ROI selection failed');
@@ -128,24 +129,49 @@ function GelTracker()
             close(dlg); uialert(fig, ME.message, 'Tracking failed'); return;
         end
         lastOut = out;
-
-        cla(ax); hold(ax,'on');
-        n = numel(out.dist12);
-        plot(ax,1:n,out.dist12,'-o','LineWidth',1.5);
-        plot(ax,1:n,out.dist34,'-s','LineWidth',1.5);
-        hold(ax,'off'); grid(ax,'on');
-        xlabel(ax,'Image number'); ylabel(ax,'Distance [orig. px]');
-        title(ax,'Tracked distances across load steps');
-        legend(ax,{'R1-R2','R3-R4'},'Location','best');
-
+        replot();
         resTable.Data = out.table;
         exportBtn.Enable = 'on';
-        statusLbl.Text = sprintf('Done: %d images. Saved to the data folder.', n);
+        statusLbl.Text = sprintf('Done: analyzed %d images. Saved to the data folder.', ...
+            numel(out.dist12));
+    end
+
+    function replot()
+        if isempty(lastOut), return; end
+        out = lastOut;
+        cla(ax);
+        n = numel(out.dist12); x = 1:n;
+        cBlue = [0 0.447 0.741]; cOrange = [0.850 0.325 0.098];
+        if showDelta.Value
+            d12 = out.delta12; d34 = out.delta34;
+            ylab = 'Change in distance [px]';
+            ttl  = 'Change in horizontal distance (vs. image 1)';
+        else
+            d12 = out.dist12;  d34 = out.dist34;
+            ylab = 'Horizontal distance [px]';
+            ttl  = 'Horizontal distance across load steps';
+        end
+        if mean(d34) >= mean(d12)
+            topD = d34; topName = 'R3-R4 (bottom pair)';
+            botD = d12; botName = 'R1-R2 (top pair)';
+        else
+            topD = d12; topName = 'R1-R2 (top pair)';
+            botD = d34; botName = 'R3-R4 (bottom pair)';
+        end
+        hold(ax,'on');
+        if showDelta.Value
+            plot(ax,[1 max(n,2)],[0 0],':','Color',[.6 .6 .6],'LineWidth',1);
+        end
+        hT = plot(ax,x,topD,'-o','Color',cOrange,'LineWidth',1.5,'MarkerSize',4);
+        hB = plot(ax,x,botD,'-o','Color',cBlue,'LineWidth',1.5,'MarkerSize',4);
+        hold(ax,'off'); grid(ax,'on'); xlim(ax,[1 max(n,2)]);
+        xlabel(ax,'Image number'); ylabel(ax,ylab); title(ax,ttl);
+        legend(ax,[hT hB],{topName,botName},'Location','east');
     end
 
     function onExport()
         if isempty(lastOut), return; end
-        [f,p] = uiputfile('*.csv','Save results as','dic_results.csv');
+        [f,p] = uiputfile('*.csv','Save results as','geltracker_results.csv');
         if isequal(f,0), return; end
         try
             writetable(lastOut.table, fullfile(p,f));
@@ -184,5 +210,15 @@ function GelTracker()
             if ~isempty(tok), key(k) = str2double(tok{end}); end
         end
         if all(~isnan(key)), [~,idx] = sort(key); else, [~,idx] = sort(lower(names)); end
+    end
+
+    function rr = localOrderCorners(rects)
+        % Reorder 4 boxes to [top-left; top-right; bottom-left; bottom-right].
+        cx = rects(:,1) + rects(:,3)/2;
+        cy = rects(:,2) + rects(:,4)/2;
+        [~, ord] = sort(cy); top = ord(1:2); bot = ord(3:4);
+        if cx(top(1)) <= cx(top(2)), TL=top(1); TR=top(2); else, TL=top(2); TR=top(1); end
+        if cx(bot(1)) <= cx(bot(2)), BL=bot(1); BR=bot(2); else, BL=bot(2); BR=bot(1); end
+        rr = rects([TL TR BL BR], :);
     end
 end
