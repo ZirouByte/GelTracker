@@ -1,31 +1,35 @@
 function GelTracker()
-% GELTRACKER  Simple point-and-click GUI for standalone DIC tracking.
+% GELTRACKER  Point-and-click marker tracking for hydrogel compression images.
 %
-%   1) Browse to a folder that contains  reference.*  and your load-step images
-%   2) Select 4 regions (R1-R4) on the reference
-%   3) Run tracking  ->  see the R1-R2 and R3-R4 distance curves + a results
-%      table, and CSV/MAT/PNG saved to the folder.
+%   1) Browse to a folder holding  reference.*  and your load-step images
+%      (.jpg .jpeg .png .tif .tiff .bmp .pdf -- PDFs are converted for you,
+%       and a multi-page PDF becomes one frame per page)
+%   2) Draw a box around each of the 4 markers (any order)
+%   3) Run tracking -> horizontal distances + change in distance, a results
+%      table, and CSV/MAT/PNG saved into the folder
 %
 % Just run:  GelTracker
 %
-% Requires geltracker_core.m on the same path (it does the actual tracking).
+% Requires geltracker_core.m and geltracker_scan.m on the MATLAB path.
 
-    if exist('geltracker_core','file') ~= 2
-        error('GelTracker:missing', ...
-            'geltracker_core.m must be on the MATLAB path (put it in the same folder).');
+    for req = {'geltracker_core','geltracker_scan'}
+        if exist(req{1},'file') ~= 2
+            error('GelTracker:missing', ...
+                '%s.m must be on the MATLAB path (keep it in the same folder).', req{1});
+        end
     end
 
     % ---------- shared state ----------
-    folder = ''; refName = ''; imgNames = {};
+    folder = ''; refPath = ''; frames = []; scanInfo = [];
     rectsDraw = []; drawScale = NaN; lastOut = [];
 
     % ---------- build UI ----------
-    fig = uifigure('Name','GelTracker', 'Position',[100 100 940 640]);
+    fig = uifigure('Name','GelTracker', 'Position',[100 100 960 660]);
     G = uigridlayout(fig,[7 1]);
     G.RowHeight = {'fit','fit','fit','fit','1x','1.2x','fit'};
     G.Padding = [16 16 16 16]; G.RowSpacing = 10;
 
-    hdr = uilabel(G, 'Text','GelTracker  —  track 4 regions across your images', ...
+    hdr = uilabel(G, 'Text','GelTracker  —  track 4 markers across your images', ...
         'FontSize',18, 'FontWeight','bold');
     hdr.Layout.Row = 1;
 
@@ -37,30 +41,34 @@ function GelTracker()
     uibutton(c1,'Text','Browse…','ButtonPushedFcn',@(~,~)onBrowse());
 
     % options row
-    c2 = uigridlayout(G,[1 5]); c2.Layout.Row = 3;
-    c2.ColumnWidth = {'1x','fit','fit','fit','fit'}; c2.Padding = [0 0 0 0]; c2.ColumnSpacing = 8;
-    infoLbl = uilabel(c2,'Text','Select a folder containing reference.* and the load-step images.', ...
+    c2 = uigridlayout(G,[1 7]); c2.Layout.Row = 3;
+    c2.ColumnWidth = {'1x','fit','fit','fit','fit','fit','fit'};
+    c2.Padding = [0 0 0 0]; c2.ColumnSpacing = 8;
+    infoLbl = uilabel(c2, ...
+        'Text','Select a folder containing reference.* and the load-step images (PDF ok).', ...
         'FontColor',[0.3 0.3 0.3]);
-    uilabel(c2,'Text','Scale factor');
+    uilabel(c2,'Text','Scale');
     scaleSpin = uispinner(c2,'Limits',[1 6],'Value',2,'Step',1);
+    uilabel(c2,'Text','PDF dpi');
+    dpiSpin = uispinner(c2,'Limits',[72 1200],'Value',300,'Step',50);
     ovCheck = uicheckbox(c2,'Text','Save overlays');
-    showDelta = uicheckbox(c2,'Text','Plot change in distance', ...
+    showDelta = uicheckbox(c2,'Text','Plot change', ...
         'ValueChangedFcn',@(~,~)replot());
 
-    % action buttons row
+    % action row
     c3 = uigridlayout(G,[1 3]); c3.Layout.Row = 4;
     c3.ColumnWidth = {'fit','fit','1x'}; c3.Padding = [0 0 0 0]; c3.ColumnSpacing = 8;
-    selectBtn = uibutton(c3,'Text','1)  Select 4 ROIs', 'Enable','off', ...
+    selectBtn = uibutton(c3,'Text','1)  Select 4 markers', 'Enable','off', ...
         'ButtonPushedFcn',@(~,~)onSelectROIs());
-    runBtn = uibutton(c3,'Text','2)  Run DIC tracking', 'Enable','off', ...
+    runBtn = uibutton(c3,'Text','2)  Run tracking', 'Enable','off', ...
         'BackgroundColor',[0.75 0.31 0.58], 'FontColor',[1 1 1], ...
         'ButtonPushedFcn',@(~,~)onRun());
-    statusLbl = uilabel(c3,'Text','ROIs: not set', 'FontColor',[0.3 0.3 0.3]);
+    statusLbl = uilabel(c3,'Text','Markers: not set', 'FontColor',[0.3 0.3 0.3]);
 
     % results plot
     ax = uiaxes(G); ax.Layout.Row = 5;
-    xlabel(ax,'Image number'); ylabel(ax,'Distance [orig. px]');
-    title(ax,'Tracked distances (run to populate)');
+    xlabel(ax,'Image number'); ylabel(ax,'Horizontal distance [px]');
+    title(ax,'Run tracking to populate');
 
     % results table
     resTable = uitable(G); resTable.Layout.Row = 6;
@@ -70,7 +78,8 @@ function GelTracker()
     c4.ColumnWidth = {'fit','1x'}; c4.Padding = [0 0 0 0];
     exportBtn = uibutton(c4,'Text','Save results as…','Enable','off', ...
         'ButtonPushedFcn',@(~,~)onExport());
-    uilabel(c4,'Text','CSV/MAT/PNG are also auto-saved into the data folder on each run.', ...
+    uilabel(c4, ...
+        'Text','CSV/MAT/PNG are also auto-saved into the data folder on each run.', ...
         'FontColor',[0.5 0.5 0.5]);
 
     % ======================================================================
@@ -78,26 +87,40 @@ function GelTracker()
         d = uigetdir(pwd,'Select the folder with reference + load-step images');
         if isequal(d,0), return; end
         folder = d; folderField.Value = d;
-        [refName, imgNames] = scanFolder(folder);
-        if isempty(refName)
-            infoLbl.Text = 'No reference.* found in that folder (name it reference.jpg / .tif / .png).';
-            selectBtn.Enable = 'off'; runBtn.Enable = 'off'; return;
+        selectBtn.Enable = 'off'; runBtn.Enable = 'off';
+        rectsDraw = []; drawScale = NaN; statusLbl.Text = 'Markers: not set';
+
+        dlg = uiprogressdlg(fig,'Title','Scanning folder','Indeterminate','on', ...
+            'Message','Looking for images (converting any PDFs)…');
+        try
+            [frames, refPath, scanInfo] = geltracker_scan(folder, dpiSpin.Value, true);
+            close(dlg);
+        catch ME
+            close(dlg);
+            infoLbl.Text = ME.message;
+            uialert(fig, ME.message, 'Cannot read this folder');
+            return;
         end
-        if isempty(imgNames)
-            infoLbl.Text = sprintf('Found %s but no load-step images.', refName);
-            selectBtn.Enable = 'off'; runBtn.Enable = 'off'; return;
+
+        msg = sprintf('Reference: %s    |    %d images will be analyzed.', ...
+            scanInfo.refName, numel(frames));
+        if scanInfo.pdfCount > 0
+            msg = sprintf('%s  (%d PDF page(s) converted via %s)', ...
+                msg, scanInfo.pageCount, scanInfo.tool);
         end
-        infoLbl.Text = sprintf('Reference: %s    |    %d images will be analyzed (reference + %d load steps).', ...
-            refName, numel(imgNames)+1, numel(imgNames));
-        selectBtn.Enable = 'on'; runBtn.Enable = 'off';
-        rectsDraw = []; drawScale = NaN; statusLbl.Text = 'ROIs: not set';
+        if ~isempty(scanInfo.message)
+            msg = sprintf('%s  —  %s', msg, scanInfo.message);
+        end
+        infoLbl.Text = msg;
+        selectBtn.Enable = 'on';
     end
 
     function onSelectROIs()
         try
             sf = scaleSpin.Value;
-            refUp = imresize(localLoadGray(fullfile(folder,refName)), sf, 'lanczos3');
-            f = figure('Name','Select 4 ROIs on the reference'); imshow(refUp); hold on;
+            refUp = imresize(localLoadGray(refPath), sf, 'lanczos3');
+            f = figure('Name','Select the 4 markers on the reference');
+            imshow(refUp); hold on;
             r = zeros(4,4);
             for i = 1:4
                 title(sprintf('Draw a box around marker %d of 4  (any order)', i));
@@ -106,24 +129,24 @@ function GelTracker()
             end
             pause(0.3); if isvalid(f), close(f); end
             rectsDraw = localOrderCorners(r); drawScale = sf;   % TL,TR,BL,BR
-            statusLbl.Text = sprintf('ROIs: set (drawn at %dx, assigned by position)', sf);
+            statusLbl.Text = sprintf('Markers: set (drawn at %dx, assigned by position)', sf);
             runBtn.Enable = 'on';
         catch ME
-            uialert(fig, ME.message, 'ROI selection failed');
+            uialert(fig, ME.message, 'Marker selection failed');
         end
     end
 
     function onRun()
         if isempty(rectsDraw)
-            uialert(fig,'Select 4 ROIs first.','No ROIs'); return;
+            uialert(fig,'Select the 4 markers first.','No markers'); return;
         end
         runScale = scaleSpin.Value;
         rr = round(rectsDraw * (runScale/drawScale));   % rescale if scale changed
-        dlg = uiprogressdlg(fig,'Title','Running DIC','Indeterminate','on', ...
+        dlg = uiprogressdlg(fig,'Title','Running GelTracker','Indeterminate','on', ...
             'Message','Tracking… per-image progress prints to the command window.');
         try
-            out = geltracker_core(folder,'ScaleFactor',runScale,'Rects',rr, ...
-                'ShowOverlays',ovCheck.Value);
+            out = geltracker_core(folder, 'ScaleFactor',runScale, 'Rects',rr, ...
+                'ShowOverlays',ovCheck.Value, 'PDFDPI',dpiSpin.Value);
             close(dlg);
         catch ME
             close(dlg); uialert(fig, ME.message, 'Tracking failed'); return;
@@ -132,8 +155,13 @@ function GelTracker()
         replot();
         resTable.Data = out.table;
         exportBtn.Enable = 'on';
-        statusLbl.Text = sprintf('Done: analyzed %d images. Saved to the data folder.', ...
-            numel(out.dist12));
+        if isfield(out,'savedIn') && ~strcmpi(out.savedIn, folder)
+            statusLbl.Text = sprintf('Done: %d images. Folder was read-only — results saved to %s', ...
+                numel(out.dist12), out.savedIn);
+        else
+            statusLbl.Text = sprintf('Done: analyzed %d images. Saved to the data folder.', ...
+                numel(out.dist12));
+        end
     end
 
     function replot()
@@ -182,34 +210,12 @@ function GelTracker()
     end
 
     % ---------- helpers ----------
-    function [ref, imgs] = scanFolder(fld)
-        exts = {'*.jpg','*.jpeg','*.png','*.tif','*.tiff','*.bmp'};
-        files = [];
-        for k = 1:numel(exts), files = [files; dir(fullfile(fld,exts{k}))]; end %#ok<AGROW>
-        ref = ''; imgs = {};
-        if isempty(files), return; end
-        names = {files.name};
-        isRef = ~cellfun('isempty', regexpi(names,'^reference\.','once'));
-        if any(isRef), ref = names{find(isRef,1)}; end
-        rest = names(~isRef);
-        if ~isempty(rest), imgs = rest(localNatSort(rest)); end
-    end
-
     function g = localLoadGray(fpath)
         g = imread(fpath);
         if ndims(g) > 2, g = g(:,:,1:min(3,size(g,3))); end
         if size(g,3) == 3, g = rgb2gray(g); end
         if size(g,3) > 1,  g = g(:,:,1); end
         if ~isa(g,'uint8'), g = im2uint8(g); end
-    end
-
-    function idx = localNatSort(names)
-        m = numel(names); key = nan(m,1);
-        for k = 1:m
-            tok = regexp(names{k},'\d+','match');
-            if ~isempty(tok), key(k) = str2double(tok{end}); end
-        end
-        if all(~isnan(key)), [~,idx] = sort(key); else, [~,idx] = sort(lower(names)); end
     end
 
     function rr = localOrderCorners(rects)
